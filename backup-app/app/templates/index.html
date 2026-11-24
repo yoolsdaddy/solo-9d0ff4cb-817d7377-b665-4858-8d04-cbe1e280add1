@@ -129,7 +129,12 @@ async function prepare(id) {
     const r = await api(`/api/backups/${id}/prepare`, {method:'POST'});
     toast(`已在暂存区准备：清退 P${r.evict_seq}，${r.merged_blocks} 个块将并入 P${r.successor_seq}。原链仍可用，确认后请发布。`, 'ok');
     refresh();
-  } catch (e) { toast(e.message, 'err'); }
+  } catch (e) {
+    // 读链后、登记前另一笔已发布：服务端返回 409 且不留下本次待发布任务，
+    // 这里提示重试并刷新，页面状态与后端保持一致。
+    toast(e.message, 'err');
+    refresh();
+  }
 }
 async function publish(id) {
   try {

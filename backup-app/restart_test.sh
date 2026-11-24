@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # 真实进程的中断/重启验证
 set -u
-export PYTHONPATH=/workspace/tools/pylibs
+# 依赖（Flask）所在路径：可用外部 PYTHONPATH 覆盖，默认沿用仓库内约定位置
+export PYTHONPATH="${PYTHONPATH:-/workspace/tools/pylibs}:$(cd "$(dirname "$0")" && pwd)"
 export BACKUP_DB=/tmp/livedata/live.db
+mkdir -p /tmp/livedata
 rm -f /tmp/livedata/live.db*
 
 start() {

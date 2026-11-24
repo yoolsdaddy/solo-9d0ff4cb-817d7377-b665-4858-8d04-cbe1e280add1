@@ -12,5 +12,6 @@ COPY app ./app
 
 EXPOSE 8000
 
-# 单进程内置服务 + SQLite，配合应用层串行化，足以演示完整链路。
+# Flask 内置服务（threaded）+ SQLite WAL。并发正确性由只读快照与
+# 发布/登记处的 BEGIN IMMEDIATE 版本 CAS 保证，不依赖单 worker。
 CMD ["python", "-m", "app.server"]

@@ -9,12 +9,17 @@
    全程只动指针和暂存表，块内容不复制，不生成临时整盘。
 4. 合并分“准备 / 发布”两步。准备只写暂存区，原链可继续还原；发布用
    chain_version 做乐观并发（CAS），同一旧链上只有先发布的一笔生效。
+   准备阶段先在 WAL 只读快照里“读版本 + 读链”算方案，再用 IMMEDIATE
+   写事务做版本 CAS 登记；若读链后、登记前另一笔已发布，方案不会被贴到
+   新链上，而是整笔拒绝（409 请重试）且不留下待发布任务。
 5. 恢复点 UUID 与显示编号 seq 终身不变，清退后 seq 出现缺口但不重排。
+6. 还原出图也在只读快照里折叠指针，并发发布不会把镜像读成“半新半旧”。
 """
 from __future__ import annotations
 
 import hashlib
 import sqlite3
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from uuid import uuid4
 
@@ -61,6 +66,26 @@ def disk_spec(conn: sqlite3.Connection) -> tuple[int, int]:
         int(get_meta(conn, "block_size")),
         int(get_meta(conn, "block_count")),
     )
+
+
+@contextmanager
+def read_snapshot(conn: sqlite3.Connection):
+    """在 WAL 只读事务里跑一组读，得到同一时刻的一致快照。
+
+    准备清退时要“读链 + 读版本”属于同一份依据：若两者落在不同时刻，
+    就会把旧链算出的方案误贴到新版本上（本次要修的竞态）。显式开
+    BEGIN 后，SQLite 到第一次读才取快照，之后整个事务读到同一版本。
+    还原出图同理：指针折叠与块内容必须来自同一快照，避免并发发布
+    把镜像读成“半新半旧”。
+    """
+    owns = not conn.in_transaction
+    if owns:
+        conn.execute("BEGIN")
+    try:
+        yield conn
+    finally:
+        if owns and conn.in_transaction:
+            conn.rollback()
 
 
 # ------------------------------------------------------------- backups ----
@@ -126,38 +151,53 @@ def materialize_blocks(conn: sqlite3.Connection, backup_id: str):
     """按块生成还原镜像的生成器（流式响应，不落临时整盘）。
 
     缺省块沿链向前继承；显式清零块产出全零字节。
+
+    折叠指针与读取块内容都发生在同一个只读快照里：即使生成器通过慢速
+    网络边下边算、期间另一笔清退完成发布，本次下载仍完整反映开始下载
+    时的那条链，不会出现“前几个块来自旧链、后几个块来自新链”的半新半旧。
     """
-    target = get_backup(conn, backup_id)
-    block_size, block_count = disk_spec(conn)
-    ordered = [b for b in list_backups(conn) if b["seq"] <= target["seq"]]
-    if not ordered:  # pragma: no cover - 目标本身存在时不可能为空
-        raise NotFoundError("链为空")
+    # 由本生成器打开的快照，迭代结束（含异常/客户端断开）时自行释放；
+    # 若调用方已处于事务中，则沿用其快照，不抢占事务控制权。
+    owns_snapshot = not conn.in_transaction
+    if owns_snapshot:
+        conn.execute("BEGIN")
+    try:
+        target = get_backup(conn, backup_id)
+        block_size, block_count = disk_spec(conn)
+        ordered = [b for b in list_backups(conn) if b["seq"] <= target["seq"]]
+        if not ordered:  # pragma: no cover - 目标本身存在时不可能为空
+            raise NotFoundError("链为空")
 
-    # 沿链折叠出目标恢复点每个槽位的最终指针
-    state: dict[int, tuple[str, int]] = {}
-    for b in ordered:
-        for r in list_pointers(conn, b["id"]):
-            state[r["block_index"]] = (r["block_hash"], r["is_zero"])
+        # 沿链折叠出目标恢复点每个槽位的最终指针
+        state: dict[int, tuple[str, int]] = {}
+        for b in ordered:
+            for r in list_pointers(conn, b["id"]):
+                state[r["block_index"]] = (r["block_hash"], r["is_zero"])
 
-    full = ordered[0]
-    if full["kind"] != "full":  # pragma: no cover - 种子数据保证
-        raise DomainError("链首不是全备")
-    full_indices = {r["block_index"] for r in list_pointers(conn, full["id"])}
-    missing = [i for i in range(block_count) if i not in state and i not in full_indices]
-    if missing:
-        raise DomainError(f"槽位 {missing[:5]} 无法沿链解析，数据不完整")
+        full = ordered[0]
+        if full["kind"] != "full":  # pragma: no cover - 种子数据保证
+            raise DomainError("链首不是全备")
+        full_indices = {r["block_index"] for r in list_pointers(conn, full["id"])}
+        missing = [
+            i for i in range(block_count) if i not in state and i not in full_indices
+        ]
+        if missing:
+            raise DomainError(f"槽位 {missing[:5]} 无法沿链解析，数据不完整")
 
-    for i in range(block_count):
-        pointer = state.get(i)
-        if pointer is None:
-            # 理论上不会到这里：全备应覆盖全部槽位
-            yield b"\x00" * block_size
-            continue
-        block_hash, is_zero = pointer
-        if is_zero:
-            yield b"\x00" * block_size
-        else:
-            yield _block_content(conn, block_hash)
+        for i in range(block_count):
+            pointer = state.get(i)
+            if pointer is None:
+                # 理论上不会到这里：全备应覆盖全部槽位
+                yield b"\x00" * block_size
+                continue
+            block_hash, is_zero = pointer
+            if is_zero:
+                yield b"\x00" * block_size
+            else:
+                yield _block_content(conn, block_hash)
+    finally:
+        if owns_snapshot and conn.in_transaction:
+            conn.rollback()
 
 
 # -------------------------------------------------------------- eviction --
@@ -173,54 +213,85 @@ def get_job(conn: sqlite3.Connection, job_id: str) -> sqlite3.Row:
 
 
 def prepare_eviction(conn: sqlite3.Connection, evict_id: str) -> dict:
-    """第一步：在暂存区准备合并，原链一行都不改。"""
-    ordered = list_backups(conn)
-    by_id = {b["id"]: b for b in ordered}
-    if evict_id not in by_id:
-        raise NotFoundError(f"恢复点不存在: {evict_id}")
+    """第一步：在暂存区准备合并，原链一行都不改。
 
-    position = next(i for i, b in enumerate(ordered) if b["id"] == evict_id)
-    if position == 0:
-        raise ConflictError("全备（链首）不能清退")
-    if position == len(ordered) - 1:
-        raise ConflictError("最后一个恢复点不能清退，没有后继可以承接块")
+    分两段，专门消除“读链 / 登记方案”之间的竞态：
 
-    if conn.execute(
-        "SELECT 1 FROM merge_jobs WHERE state = 'ready' LIMIT 1"
-    ).fetchone():
-        raise ConflictError("已有一笔清退在准备/待发布中，请先发布或放弃它")
+    1. 只读快照段：在同一个 WAL 只读事务里读链、读版本、算方案，
+       得到的方案死钉在 ``base_version`` 上。这一阶段不拿写锁，另一笔
+       清退照常发布，下载也照常进行。
+    2. 登记段：``BEGIN IMMEDIATE`` 拿写锁后先做版本 CAS。若在“开始读链
+       之后、登记方案之前”另一笔已发布，版本已变，则整笔拒绝并提示
+       重试，**不写入任何 merge_jobs/staged_blocks 行**——不会把旧链方案
+       误贴到新链，也不会留下本次的待发布任务。
+    """
+    # ---- 段 1：一致快照里算方案（不阻塞并发发布/下载）
+    with read_snapshot(conn):
+        ordered = list_backups(conn)
+        by_id = {b["id"]: b for b in ordered}
+        if evict_id not in by_id:
+            raise NotFoundError(f"恢复点不存在: {evict_id}")
 
-    succ = ordered[position + 1]
-    target_rows = list_pointers(conn, evict_id)
-    succ_indices = {r["block_index"] for r in list_pointers(conn, succ["id"])}
+        position = next(i for i, b in enumerate(ordered) if b["id"] == evict_id)
+        if position == 0:
+            raise ConflictError("全备（链首）不能清退")
+        if position == len(ordered) - 1:
+            raise ConflictError("最后一个恢复点不能清退，没有后继可以承接块")
 
-    # 后继尚未覆盖的槽位才需要并入；后继自己写过的（含再次清零）保持后继语义
-    to_merge = [r for r in target_rows if r["block_index"] not in succ_indices]
+        # 版本与链在同一快照内读取：方案到底基于哪条链，由此唯一确定
+        base_version = chain_version(conn)
 
+        succ = ordered[position + 1]
+        target_rows = list_pointers(conn, evict_id)
+        succ_indices = {r["block_index"] for r in list_pointers(conn, succ["id"])}
+
+        # 后继尚未覆盖的槽位才需要并入；后继自己写过的（含再次清零）保持后继语义
+        to_merge = [r for r in target_rows if r["block_index"] not in succ_indices]
+        plan = [
+            (r["block_index"], r["block_hash"], r["is_zero"]) for r in to_merge
+        ]
+        evict_seq = by_id[evict_id]["seq"]
+        succ_id, succ_seq = succ["id"], succ["seq"]
+
+    # ---- 段 2：写锁内版本 CAS 后登记；版本已变则整笔作废且不落任何行
     job_id = uuid4().hex
-    base_version = chain_version(conn)
-    conn.execute(
-        "INSERT INTO merge_jobs(id, evict_id, based_on_version, state, created_at) "
-        "VALUES(?, ?, ?, 'ready', ?)",
-        (job_id, evict_id, base_version, _now()),
-    )
-    conn.executemany(
-        "INSERT INTO staged_blocks(job_id, block_index, block_hash, is_zero) "
-        "VALUES(?, ?, ?, ?)",
-        [
-            (job_id, r["block_index"], r["block_hash"], r["is_zero"])
-            for r in to_merge
-        ],
-    )
-    conn.commit()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        current_version = chain_version(conn)
+        if current_version != base_version:
+            conn.rollback()
+            raise ConflictError(
+                f"链版本已从 {base_version} 变为 {current_version}，"
+                "本笔清退在读取旧链期间已有其他清退发布，旧链方案已失效，请重试"
+            )
+
+        conn.execute(
+            "INSERT INTO merge_jobs(id, evict_id, based_on_version, state, created_at) "
+            "VALUES(?, ?, ?, 'ready', ?)",
+            (job_id, evict_id, base_version, _now()),
+        )
+        conn.executemany(
+            "INSERT INTO staged_blocks(job_id, block_index, block_hash, is_zero) "
+            "VALUES(?, ?, ?, ?)",
+            [(job_id, idx, h, z) for idx, h, z in plan],
+        )
+        conn.commit()
+    except ConflictError:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
+    except Exception:
+        conn.rollback()
+        raise
+
     return {
         "job_id": job_id,
         "evict_id": evict_id,
-        "evict_seq": by_id[evict_id]["seq"],
-        "successor_id": succ["id"],
-        "successor_seq": succ["seq"],
+        "evict_seq": evict_seq,
+        "successor_id": succ_id,
+        "successor_seq": succ_seq,
         "based_on_version": base_version,
-        "merged_blocks": len(to_merge),
+        "merged_blocks": len(plan),
         "state": "ready",
     }
 
@@ -260,7 +331,11 @@ def publish_eviction(conn: sqlite3.Connection, job_id: str) -> dict:
             raise ConflictError("恢复点位置已变化，无法按原计划清退，请重试")
         succ = ordered[position + 1]
 
-        # 后继原有指针（在删除前读出来）与暂存区槽位合并
+        # 后继原有指针（在删除前读出来）与暂存区槽位合并。
+        # 语义上后继更靠后、覆盖力更强：同一槽位若后继自己写过（含再次
+        # 清零），一律保留后继的值；只有后继完全没写的槽位才继承被清退点。
+        # 正常路径下（版本 CAS 保证链未变）两者槽位本就互斥，这里显式
+        # 让后继优先是防御性加固，避免任何陈旧方案覆盖后继语义。
         old_succ = list_pointers(conn, succ["id"])
         staged = list(
             conn.execute(
@@ -269,11 +344,9 @@ def publish_eviction(conn: sqlite3.Connection, job_id: str) -> dict:
                 (job_id,),
             )
         )
-        staged_indices = {r["block_index"] for r in staged}
         merged = {r["block_index"]: (r["block_hash"], r["is_zero"]) for r in staged}
         for r in old_succ:
-            if r["block_index"] not in staged_indices:
-                merged[r["block_index"]] = (r["block_hash"], r["is_zero"])
+            merged[r["block_index"]] = (r["block_hash"], r["is_zero"])
 
         # 以下改动在同一事务内一次原子提交，外部要么看到旧链、要么看到新链：
         # 1) 后继指针整体替换为“原后继 + 并入槽位”

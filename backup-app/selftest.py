@@ -127,8 +127,12 @@ def main() -> int:
     print("\nT3 交错清退（同一旧链两笔任务的乐观并发）")
     p3 = next(b["id"] for b in s2["backups"] if b["seq"] == 3)
     job_a = chain.prepare_eviction(conn, p3)
-    check("已有 ready 任务时再准备被拒绝（串行化）",
-          _expect_conflict(lambda: chain.prepare_eviction(conn, p3)))
+    # 修复后不再做“全局仅一笔 ready”的串行限制：准备本身不写链，允许并发；
+    # 正确性由登记/发布两处的版本 CAS 兜底。这里验证同基线可再准备一笔。
+    job_serial = chain.prepare_eviction(conn, p3)
+    check("准备阶段不阻塞另一笔待发布任务（不再全局串行）",
+          job_serial["based_on_version"] == 2)
+    chain.abandon_job(conn, job_serial["job_id"])
     # 模拟另一笔基于同一旧链（version=2）的任务：放弃 A 后准备 B，再让 A 仍旧发布
     job_b_payload = dict(job_a)  # 同一基线版本 2、同一清退对象的等价任务
     chain.abandon_job(conn, job_a["job_id"])
@@ -145,6 +149,106 @@ def main() -> int:
           chain.get_job(conn, stale_id)["state"] == "stale")
     check("基于新链（v3）重新准备并发布可以成功",
           _retry_succeeds(conn))
+
+    # ------------------------------------------------- T3b 读链/登记竞态
+    # 核心竞态：本次开始读链之后、登记方案之前，另一笔清退完成发布。
+    # 修复要求：把本次拒绝（409 提示重试）、不留下本次待发布任务、
+    # 且绝不能让旧链方案贴到新链上污染存活点镜像。
+    # 用确定性钩子在“读链+读版本”快照结束、进入登记写事务之前插入发布。
+    print("\nT3b 读链后/登记前另一笔先发布（前驱、后继两种被清退次序）")
+
+    def race_case(label, concurrent_evict_seq, this_evict_seq):
+        race_db = os.path.join(tmp, f"race-{concurrent_evict_seq}-{this_evict_seq}.db")
+        rc = connect(race_db)
+        init_db(rc)
+        seed_if_empty(rc)
+        before_seqs = [b["seq"] for b in chain.chain_snapshot(rc)["backups"]]
+        this_id = next(
+            b["id"] for b in chain.chain_snapshot(rc)["backups"]
+            if b["seq"] == this_evict_seq
+        )
+        real_version = chain.chain_version
+        fired = {"done": False}
+
+        def hooked(conn):
+            v = real_version(conn)
+            if not fired["done"]:
+                fired["done"] = True
+                # 独立连接上完成另一笔清退的“准备 + 发布”
+                other_id = next(
+                    b["id"] for b in chain.chain_snapshot(conn)["backups"]
+                    if b["seq"] == concurrent_evict_seq
+                )
+                oc = connect(race_db)
+                try:
+                    oj = chain.prepare_eviction(oc, other_id)
+                    chain.publish_eviction(oc, oj["job_id"])
+                finally:
+                    oc.close()
+            return v
+
+        chain.chain_version = hooked
+        try:
+            rejected = _expect_conflict_call(lambda: chain.prepare_eviction(rc, this_id))
+        finally:
+            chain.chain_version = real_version
+        check(f"[{label}] 本次准备被拒并提示重试",
+              isinstance(rejected, str) and "重试" in rejected, str(rejected))
+
+        jobs = chain.list_jobs(rc)
+        ready = [j for j in jobs if j["state"] == "ready"]
+        check(f"[{label}] 不留下本次的待发布任务",
+              all(j["evict_id"] != this_id for j in ready),
+              str([(j["state"], j["evict_id"]) for j in jobs]))
+        check(f"[{label}] 另一笔已发布生效，链版本 +1",
+              chain.chain_version(rc) == 1)
+        orphans = rc.execute(
+            "SELECT COUNT(*) c FROM staged_blocks "
+            "WHERE job_id NOT IN (SELECT id FROM merge_jobs)"
+        ).fetchone()["c"]
+        check(f"[{label}] 无孤儿暂存行", orphans == 0, f"orphans={orphans}")
+
+        # 存活点镜像必须与并发发布前的同 seq 真值逐字节一致
+        snap = chain.chain_snapshot(rc)
+        bad = []
+        for b in snap["backups"]:
+            if image_bytes(rc, b["id"]) != expected_image(b["seq"]):
+                bad.append(b["seq"])
+        check(f"[{label}] 存活点镜像与清退前按原编号一致", bad == [], f"bad seq={bad}")
+        check(f"[{label}] 其余恢复点编号除被并发清退点外均保留",
+              [s for s in before_seqs if s in [b["seq"] for b in snap["backups"]]]
+              == [b["seq"] for b in snap["backups"]])
+        rc.close()
+
+    # 后继先被清退（P3 先走），再去清退其前驱 P2：最易把旧方案贴到新链的情形
+    race_case("后继先清退", concurrent_evict_seq=3, this_evict_seq=2)
+    # 前驱先被清退（P1 先走），再去清退其后继 P2
+    race_case("前驱先清退", concurrent_evict_seq=1, this_evict_seq=2)
+
+    # ------------------------------------------------- T3c 登记后过期再发布
+    # 已登记（ready）的合法方案，若在发布前因另一笔先发布而“过期”，
+    # 发布时必须拒绝，且不得改动链、不得污染任何存活点镜像。
+    print("\nT3c 已登记方案在发布前过期")
+    exp_db = os.path.join(tmp, "expire.db")
+    ec = connect(exp_db)
+    init_db(ec)
+    seed_if_empty(ec)
+    # 两笔都基于同一旧链 v0 各自正常准备
+    job_late = chain.prepare_eviction(ec, "seed-02")
+    job_early = chain.prepare_eviction(ec, "seed-01")
+    check("同基线两笔方案可同时登记（准备互不阻塞）",
+          job_late["based_on_version"] == job_early["based_on_version"] == 0)
+    chain.publish_eviction(ec, job_early["job_id"])  # 先发布 P1 → v1
+    check("先发布者使链版本 → 1", chain.chain_version(ec) == 1)
+    mid_imgs = images_before(ec)
+    msg = _expect_conflict_msg(ec, job_late["job_id"])
+    check("登记后过期的方案发布被拒并提示重试",
+          msg is not None and "重试" in msg, str(msg))
+    check("过期方案被标记 stale",
+          chain.get_job(ec, job_late["job_id"])["state"] == "stale")
+    check("过期发布未改动链（存活点镜像不变）",
+          images_before(ec) == mid_imgs)
+    ec.close()
 
     # -------------------------------------------------------- T4 中断重启
     print("\nT4 中断 / 重启（最后发布的链持久化，半成品任务作废）")
@@ -258,6 +362,15 @@ def _expect_conflict(fn) -> bool:
 def _expect_conflict_msg(conn, job_id):
     try:
         chain.publish_eviction(conn, job_id)
+        return None
+    except chain.ConflictError as e:
+        return str(e)
+
+
+def _expect_conflict_call(fn):
+    """执行零参调用，若抛 ConflictError 返回其消息，否则 None。"""
+    try:
+        fn()
         return None
     except chain.ConflictError as e:
         return str(e)
